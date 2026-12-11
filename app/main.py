@@ -1,7 +1,8 @@
-"""教材用の架空の旅行予約サイト（脆弱性のある構成）。実在のサービスとは関係ありません。"""
+"""教材用の架空の旅行予約サイト（4層を直した構成）。実在のサービスとは関係ありません。"""
 import hashlib
 import html
 import os
+import secrets
 from typing import Optional
 
 import psycopg
@@ -11,6 +12,8 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["DATABASE_URL"]
+# 層4：口座番号の暗号鍵は DB の外（このコンテナの環境変数）にだけ置く
+FIELD_KEY = os.environ["LAB_FIELD_KEY"]
 SERVICE_ID = "jusnity-trip-booking-lab"
 app = FastAPI(title="Demo Trip Booking Portal")
 
@@ -65,7 +68,7 @@ def ready():
     with get_conn() as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) AS cnt FROM lab_members")
         members = cur.fetchone()["cnt"]
-    return {"status": "ok", "service": SERVICE_ID, "variant": "vulnerable-main", "members": members}
+    return {"status": "ok", "service": SERVICE_ID, "variant": "hardened-solution", "members": members}
 
 
 @app.post("/api/bus/bookings", status_code=201)
@@ -73,14 +76,15 @@ def create_bus_booking(payload: BookingIn, authorization: Optional[str] = Header
     with get_conn() as conn:
         member = require_member(conn, authorization)
         with conn.cursor() as cur:
-            # 予約番号は連番の既定値（BUS-260801, BUS-260802, ...）
+            # 教材用に足した関連対策：新しい予約番号は連番ではなく推測しにくい値にする
+            new_code = "BUS-" + secrets.token_hex(6).upper()
             cur.execute(
                 """
-                INSERT INTO bus_bookings (member_id, route_name, depart_at, passenger_name, passenger_phone, passenger_email, seat_count)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO bus_bookings (booking_code, member_id, route_name, depart_at, passenger_name, passenger_phone, passenger_email, seat_count)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING booking_code
                 """,
-                (member["member_id"], payload.route_name, payload.depart_at, payload.passenger_name,
+                (new_code, member["member_id"], payload.route_name, payload.depart_at, payload.passenger_name,
                  payload.passenger_phone, payload.passenger_email, payload.seat_count),
             )
             code = cur.fetchone()["booking_code"]
@@ -89,17 +93,19 @@ def create_bus_booking(payload: BookingIn, authorization: Optional[str] = Header
 
 
 @app.get("/bus/complete/{booking_code}", response_class=HTMLResponse)
-def bus_booking_complete(booking_code: str):
-    # 不備：ログインの確認も、予約の持ち主の確認もしていない
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT booking_code, route_name, depart_at, passenger_name, passenger_phone, passenger_email, seat_count
-            FROM bus_bookings WHERE booking_code = %s
-            """,
-            (booking_code,),
-        )
-        b = cur.fetchone()
+def bus_booking_complete(booking_code: str, authorization: Optional[str] = Header(default=None)):
+    # 層1：ログインを求め（401）、予約の持ち主でなければ存在しない予約と同じ 404 を返す
+    with get_conn() as conn:
+        member = require_member(conn, authorization)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT booking_code, route_name, depart_at, passenger_name, passenger_phone, passenger_email, seat_count
+                FROM bus_bookings WHERE booking_code = %s AND member_id = %s
+                """,
+                (booking_code, member["member_id"]),
+            )
+            b = cur.fetchone()
     if b is None:
         raise HTTPException(status_code=404, detail="booking_not_found")
     body = (
@@ -114,7 +120,7 @@ def bus_booking_complete(booking_code: str):
         f"<dt>座席数</dt><dd>{int(b['seat_count'])}</dd>"
         "</dl></body></html>"
     )
-    return HTMLResponse(content=body)
+    return HTMLResponse(content=body, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/refund-accounts", status_code=201)
@@ -122,13 +128,14 @@ def register_refund_account(payload: RefundAccountIn, authorization: Optional[st
     with get_conn() as conn:
         member = require_member(conn, authorization)
         with conn.cursor() as cur:
-            # 不備：口座番号を平文のまま保存している
+            # 層4：口座番号は DB の外の鍵で暗号化し、表示用の下4桁だけを別に持つ
             cur.execute(
                 """
-                INSERT INTO refund_accounts (member_id, bank_code, branch_code, account_number, holder_kana)
-                VALUES (%s, %s, %s, %s, %s) RETURNING refund_id
+                INSERT INTO refund_accounts (member_id, bank_code, branch_code, account_number_enc, account_last4, holder_kana)
+                VALUES (%s, %s, %s, pgp_sym_encrypt(%s, %s), %s, %s) RETURNING refund_id
                 """,
-                (member["member_id"], payload.bank_code, payload.branch_code, payload.account_number, payload.holder_kana),
+                (member["member_id"], payload.bank_code, payload.branch_code, payload.account_number, FIELD_KEY,
+                 payload.account_number[-4:], payload.holder_kana),
             )
             refund_id = cur.fetchone()["refund_id"]
         conn.commit()
@@ -142,7 +149,7 @@ def my_refund_accounts(authorization: Optional[str] = Header(default=None)):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT refund_id, bank_code, branch_code, right(account_number, 4) AS account_last4, holder_kana
+                SELECT refund_id, bank_code, branch_code, account_last4, holder_kana
                 FROM refund_accounts WHERE member_id = %s ORDER BY refund_id
                 """,
                 (member["member_id"],),
@@ -160,9 +167,13 @@ def link_reservations(
     if not x_link_client or not x_link_key:
         raise HTTPException(status_code=401, detail="link_credentials_required")
     with get_conn() as conn, conn.cursor() as cur:
-        # 不備：有効フラグだけを見ていて、削除予定日（retire_by）を過ぎた許可も通る
+        # 層2：有効フラグに加え、削除予定日（retire_by）を過ぎた許可は通さない（当日までは有効）
         cur.execute(
-            "SELECT client_id FROM link_clients WHERE client_id = %s AND key_sha256 = %s AND enabled",
+            """
+            SELECT client_id FROM link_clients
+            WHERE client_id = %s AND key_sha256 = %s AND enabled
+              AND (retire_by IS NULL OR retire_by >= current_date)
+            """,
             (x_link_client, sha256_hex(x_link_key)),
         )
         if cur.fetchone() is None:

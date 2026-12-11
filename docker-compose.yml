@@ -1,4 +1,4 @@
-name: jusnity-lab-d82-main
+name: jusnity-lab-d82-solution
 
 services:
   db:
@@ -19,6 +19,8 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_booking
+      # 層4：口座番号の暗号鍵はDBの外（app コンテナの環境変数）に置く。演習用の固定値
+      LAB_FIELD_KEY: demo_field_key_change_me
     depends_on:
       db:
         condition: service_healthy

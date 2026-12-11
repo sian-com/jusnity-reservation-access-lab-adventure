@@ -59,7 +59,7 @@ INSERT INTO air_reservations VALUES
     ('AIR-0002', 2, '佐藤 花子', NULL,        'TZ0000022', '2031-01-31', 'JPN', 'LB205', '2026-09-20'),
     ('AIR-0003', 3, '鈴木 一郎', '田中 美咲', 'TZ0000033', '2029-08-31', 'JPN', 'LB309', '2026-10-22');
 
--- システム間連携の接続許可。2024年に削除する予定だった旧連携の許可が有効なまま残っている
+-- システム間連携の接続許可。層2：削除予定日（retire_by）を過ぎた旧連携の許可は棚卸しで削除した
 CREATE TABLE link_clients (
     client_id  TEXT PRIMARY KEY,
     key_sha256 TEXT NOT NULL,
@@ -69,55 +69,37 @@ CREATE TABLE link_clients (
 );
 
 INSERT INTO link_clients VALUES
-    ('lab_link_settlement',  encode(digest('demo_link_key_settlement', 'sha256'), 'hex'), '決済連携（現行）', NULL, TRUE),
-    ('lab_link_legacy_2024', encode(digest('demo_link_key_legacy', 'sha256'), 'hex'),     '旧連携（2024年に削除予定）', '2024-12-31', TRUE);
+    ('lab_link_settlement', encode(digest('demo_link_key_settlement', 'sha256'), 'hex'), '決済連携（現行）', NULL, TRUE);
 
--- 返金先の口座。口座番号を平文で保存している
+-- 返金先の口座。層4：口座番号は DB の外に置いた鍵（app の LAB_FIELD_KEY）で暗号化し、表示用に下4桁だけを持つ
 CREATE TABLE refund_accounts (
-    refund_id      SERIAL PRIMARY KEY,
-    member_id      INTEGER NOT NULL REFERENCES lab_members(member_id),
-    bank_code      TEXT NOT NULL,
-    branch_code    TEXT NOT NULL,
-    account_number TEXT NOT NULL,
-    holder_kana    TEXT NOT NULL,
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    refund_id          SERIAL PRIMARY KEY,
+    member_id          INTEGER NOT NULL REFERENCES lab_members(member_id),
+    bank_code          TEXT NOT NULL,
+    branch_code        TEXT NOT NULL,
+    account_number_enc BYTEA NOT NULL,
+    account_last4      TEXT NOT NULL CHECK (account_last4 ~ '^[0-9]{4}$'),
+    holder_kana        TEXT NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-INSERT INTO refund_accounts (member_id, bank_code, branch_code, account_number, holder_kana) VALUES
-    (1, '0001', '001', '9990011', 'ヤマダ タロウ'),
-    (2, '0002', '002', '9990022', 'サトウ ハナコ'),
-    (3, '0003', '003', '9990033', 'スズキ イチロウ');
+-- 初期データの暗号化だけに演習用の鍵を使う（鍵の値は DB に保存しない）
+INSERT INTO refund_accounts (member_id, bank_code, branch_code, account_number_enc, account_last4, holder_kana) VALUES
+    (1, '0001', '001', pgp_sym_encrypt('9990011', 'demo_field_key_change_me'), '0011', 'ヤマダ タロウ'),
+    (2, '0002', '002', pgp_sym_encrypt('9990022', 'demo_field_key_change_me'), '0022', 'サトウ ハナコ'),
+    (3, '0003', '003', pgp_sym_encrypt('9990033', 'demo_field_key_change_me'), '0033', 'スズキ イチロウ');
 
--- 設定表。旧カード情報の暗号化に使った鍵が、データと同じDBに置かれている
+-- 設定表。層4：旧カード情報の暗号化に使った鍵は、旧ログとともに削除した
 CREATE TABLE lab_app_settings (
     setting_key   TEXT PRIMARY KEY,
     setting_value TEXT NOT NULL
 );
 
 INSERT INTO lab_app_settings VALUES
-    ('site_title', 'デモ旅行予約'),
-    ('legacy_card_cipher_key', 'demo_legacy_cipher_key');
+    ('site_title', 'デモ旅行予約');
 
--- 決済方式の移行（カード情報を持たない方式へ）の前に書かれた会費の支払いログ。移行後も消されずに残っている
-CREATE TABLE legacy_fee_logs (
-    log_ref         TEXT PRIMARY KEY,
-    member_id       INTEGER NOT NULL,
-    logged_at       TIMESTAMP NOT NULL,
-    fee_yen         INTEGER NOT NULL,
-    card_holder     TEXT NOT NULL,
-    card_number_enc BYTEA NOT NULL,
-    card_expiry     TEXT NOT NULL
-);
-
-INSERT INTO legacy_fee_logs VALUES
-    ('LFL-2018-0001', 1, '2018-03-01 10:00', 490, 'TARO YAMADA',   pgp_sym_encrypt('4111111111111111', 'demo_legacy_cipher_key'), '12/19'),
-    ('LFL-2018-0002', 2, '2018-04-01 10:00', 490, 'HANAKO SATO',   pgp_sym_encrypt('5555555555554444', 'demo_legacy_cipher_key'), '06/20'),
-    ('LFL-2018-0003', 3, '2018-05-01 10:00', 490, 'ICHIRO SUZUKI', pgp_sym_encrypt('4012888888881881', 'demo_legacy_cipher_key'), '09/21');
-
--- 過去に取った口座表の複製。不要になったあとも残っている
-CREATE SCHEMA lab_backup;
-CREATE TABLE lab_backup.refund_accounts_2022 AS
-    SELECT refund_id, member_id, bank_code, branch_code, account_number, holder_kana FROM refund_accounts;
+-- 層4：決済方式の移行前に書かれた会費の支払いログ（legacy_fee_logs）と、
+-- 不要になった口座表の複製（lab_backup スキーマ）は棚卸しで削除した（初期化のときに作らない）
 
 -- 日次レポート（件数だけ）
 CREATE VIEW report_booking_counts AS
@@ -131,7 +113,6 @@ GRANT SELECT ON lab_members, link_clients, air_reservations TO lab_app;
 GRANT SELECT, INSERT ON bus_bookings, refund_accounts TO lab_app;
 GRANT USAGE, SELECT ON SEQUENCE bus_booking_no_seq, bus_bookings_booking_id_seq, refund_accounts_refund_id_seq TO lab_app;
 
--- 集計用ロール：レポートに要らない表と複製まで読める
-GRANT USAGE ON SCHEMA public, lab_backup TO lab_report_svc;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO lab_report_svc;
-GRANT SELECT ON ALL TABLES IN SCHEMA lab_backup TO lab_report_svc;
+-- 層3：集計用ロールが読めるのは日次レポートのビュー（件数だけ）に限る
+GRANT USAGE ON SCHEMA public TO lab_report_svc;
+GRANT SELECT ON report_booking_counts TO lab_report_svc;
