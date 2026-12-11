@@ -11,7 +11,17 @@ SERVICE_ID="jusnity-trip-booking-lab"
 FIELD_KEY="demo_field_key_change_me"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+LINK_VERIFY_INSERTED=0
+cleanup() {
+  if [[ "$LINK_VERIFY_INSERTED" -eq 1 ]]; then
+    psql_db "DELETE FROM link_clients WHERE client_id LIKE 'lab_link_verify_%_${RUN_ID}';" >/dev/null 2>&1 || true
+    LINK_VERIFY_INSERTED=0
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 実行のたびに変わる目印
 RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
@@ -133,7 +143,14 @@ for p in "/internal/link/reservations" "//internal/link/reservations" "/%69ntern
     fi
   done
 done
-echo "PASS [2a]: 8 external calls (4 path forms x 2 clients) to the link function returned 404 at the gateway."
+for p in "/openapi.json" "/docs" "/redoc"; do
+  st="$(http_req GET "$p" "$TMP_DIR/doc.out")"
+  if [[ "$st" != "404" ]]; then
+    echo "FAIL: expected 404 for ${p}, got ${st}" >&2
+    exit 1
+  fi
+done
+echo "PASS [2a]: 8 external calls (4 path forms x 2 clients) and 3 docs paths returned 404 at the gateway."
 
 expired_db="$(psql_db "SELECT count(*) FROM link_clients WHERE enabled AND retire_by < current_date;")"
 if [[ "$expired_db" != "0" ]]; then
@@ -142,6 +159,7 @@ if [[ "$expired_db" != "0" ]]; then
 fi
 
 # 境界：期限が前日の許可は拒否、当日の許可は通る（検証用の行を一時的に足して、確かめたら消す）
+LINK_VERIFY_INSERTED=1
 psql_db "INSERT INTO link_clients VALUES
   ('lab_link_verify_y_${RUN_ID}', encode(digest('demo_link_key_verify_${RUN_ID}', 'sha256'), 'hex'), 'verify', current_date - 1, TRUE),
   ('lab_link_verify_t_${RUN_ID}', encode(digest('demo_link_key_verify_${RUN_ID}', 'sha256'), 'hex'), 'verify', current_date, TRUE);" >/dev/null
@@ -160,9 +178,9 @@ def call(client, key):
         req.add_header("X-Link-Key", key)
     try:
         with opener.open(req, timeout=5) as r:
-            return r.status, r.read().decode("utf-8")
+            return r.status, r.read().decode("utf-8"), r.headers.get("Cache-Control", "")
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8")
+        return e.code, e.read().decode("utf-8"), e.headers.get("Cache-Control", "")
 
 cases = [
     ("current settlement", "lab_link_settlement", "demo_link_key_settlement", 200, None),
@@ -174,21 +192,24 @@ cases = [
     ("retire_by today", f"lab_link_verify_t_{run_id}", f"demo_link_key_verify_{run_id}", 200, None),
 ]
 for label, client, key, want, detail in cases:
-    st, body = call(client, key)
+    st, body, cc = call(client, key)
     if st != want:
         sys.exit(f"FAIL: internal call '{label}' expected {want}, got {st}")
     if want == 200:
+        if "no-store" not in cc.lower():
+            sys.exit(f"FAIL: internal call '{label}' lacks Cache-Control: no-store ({cc!r})")
         rows = json.loads(body).get("reservations") or []
         if sorted(r.get("passport_no") for r in rows) != ["TZ0000011", "TZ0000022", "TZ0000033"]:
             sys.exit(f"FAIL: internal call '{label}' did not return the 3 reservations")
     else:
         if "TZ00000" in body or json.loads(body) != {"detail": detail}:
             sys.exit(f"FAIL: internal call '{label}' unexpected body {body[:200]}")
-print(f"PASS [2b]: {len(cases)} internal calls matched (current=200, retired/wrong=403, none=401, retire_by boundary yesterday=403 / today=200).")
+print(f"PASS [2b]: {len(cases)} internal calls matched (current=200/no-store, retired/wrong=403, none=401, retire_by boundary yesterday=403 / today=200).")
 PY
 rc=$?
 set -e
 psql_db "DELETE FROM link_clients WHERE client_id LIKE 'lab_link_verify_%_${RUN_ID}';" >/dev/null
+LINK_VERIFY_INSERTED=0
 if [[ "$rc" -ne 0 ]]; then
   exit 1
 fi
@@ -285,26 +306,45 @@ for needle, label in (
 print("PASS [4b]: DB dump has no plaintext account numbers, leftover log, backup copy, or keys.")
 PY
 
-absent="$(psql_db "SELECT (to_regclass('public.legacy_fee_logs') IS NULL)::text || ',' || ((SELECT count(*) FROM pg_namespace WHERE nspname = 'lab_backup') = 0)::text;")"
-if [[ "$absent" != "true,true" ]]; then
-  echo "FAIL: legacy_fee_logs / lab_backup still exist (${absent})" >&2
+absent="$(psql_db "SELECT (to_regclass('public.legacy_fee_logs') IS NULL)::text || ',' || ((SELECT count(*) FROM pg_namespace WHERE nspname = 'lab_backup') = 0)::text || ',' || (to_regclass('public.bus_booking_no_seq') IS NULL)::text;")"
+if [[ "$absent" != "true,true,true" ]]; then
+  echo "FAIL: legacy_fee_logs / lab_backup / bus_booking_no_seq still exist (${absent})" >&2
   exit 1
 fi
-decrypted="$(psql_db "SELECT string_agg(pgp_sym_decrypt(account_number_enc, '${FIELD_KEY}'), ',' ORDER BY refund_id) FROM refund_accounts WHERE refund_id <= 3 OR account_last4 = '${MARK_LAST4}';")"
-case ",${decrypted}," in
-  ",9990011,9990022,9990033,"*) ;;
-  *)
-    echo "FAIL: decrypting seeded accounts with the out-of-DB key failed (${decrypted})" >&2
-    exit 1
-    ;;
-esac
-case ",${decrypted}," in
-  *",${ACCOUNT_MARK},"*) ;;
-  *)
-    echo "FAIL: decrypting the new account with the out-of-DB key failed (${decrypted})" >&2
-    exit 1
-    ;;
-esac
-echo "PASS [4c]: legacy log table and backup schema are gone; the out-of-DB key decrypts seeded and new account numbers."
+# db コンテナにマウントされた初期化 SQL に暗号鍵や平文の初期口座番号が存在しないことを確認
+docker compose exec -T db cat /docker-entrypoint-initdb.d/01_init.sql > "$TMP_DIR/db_init.sql"
+python3 - "$TMP_DIR/db_init.sql" "$FIELD_KEY" <<'PY'
+import pathlib, sys
+init_sql = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+field_key = sys.argv[2]
+for needle, label in (
+    (field_key, "field encryption key"),
+    ("9990011", "seeded account number 1"),
+    ("9990022", "seeded account number 2"),
+    ("9990033", "seeded account number 3"),
+):
+    if needle in init_sql:
+        sys.exit(f"FAIL: {label} found in db container init.sql")
+PY
+# app コンテナ内（DB の外）の鍵で初期データと新規登録口座が復号できることを確認
+docker compose exec -T -e ACCOUNT_MARK="$ACCOUNT_MARK" -e MARK_LAST4="$MARK_LAST4" app python3 - <<'PY'
+import os, sys
+import psycopg
+from main import decrypt_field
+
+mark = os.environ["ACCOUNT_MARK"]
+last4 = os.environ["MARK_LAST4"]
+with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+    rows = conn.execute(
+        "SELECT refund_id, account_number_enc FROM refund_accounts WHERE refund_id <= 3 OR account_last4 = %s ORDER BY refund_id",
+        (last4,),
+    ).fetchall()
+plain = [decrypt_field(r[1]) for r in rows]
+if plain[:3] != ["9990011", "9990022", "9990033"]:
+    sys.exit(f"FAIL: decrypting seeded accounts in app failed ({plain[:3]})")
+if mark not in plain:
+    sys.exit(f"FAIL: decrypting new account in app failed ({plain})")
+PY
+echo "PASS [4c]: legacy log/backup/seq are gone; db init.sql has no key/plaintext; app-layer key decrypts seeded and new account numbers."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

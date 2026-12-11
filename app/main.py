@@ -6,16 +6,24 @@ import secrets
 from typing import Optional
 
 import psycopg
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["DATABASE_URL"]
-# 層4：口座番号の暗号鍵は DB の外（このコンテナの環境変数）にだけ置く
+# 層4：口座番号の暗号鍵は DB の外（このコンテナの環境変数）にだけ置き、暗号化もアプリ層で完結させる
 FIELD_KEY = os.environ["LAB_FIELD_KEY"]
+FIELD_AES_KEY = hashlib.sha256(FIELD_KEY.encode("utf-8")).digest()
 SERVICE_ID = "jusnity-trip-booking-lab"
-app = FastAPI(title="Demo Trip Booking Portal")
+# 層2（多層防御）：本番想定では OpenAPI / Swagger UI を外部公開しない
+app = FastAPI(
+    title="Demo Trip Booking Portal",
+    openapi_url=None,
+    docs_url=None,
+    redoc_url=None,
+)
 
 
 class BookingIn(BaseModel):
@@ -40,6 +48,18 @@ def get_conn() -> psycopg.Connection:
 
 def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def encrypt_field(plaintext: str) -> bytes:
+    """アプリ層で AES-256-GCM 暗号化する（DB 側へ鍵も平文も送らない）。"""
+    nonce = secrets.token_bytes(12)
+    return nonce + AESGCM(FIELD_AES_KEY).encrypt(nonce, plaintext.encode("utf-8"), None)
+
+
+def decrypt_field(blob: bytes) -> str:
+    """アプリ層で AES-256-GCM 復号する。"""
+    raw = bytes(blob)
+    return AESGCM(FIELD_AES_KEY).decrypt(raw[:12], raw[12:], None).decode("utf-8")
 
 
 def authenticate(conn: psycopg.Connection, authorization: Optional[str]) -> Optional[dict]:
@@ -128,13 +148,14 @@ def register_refund_account(payload: RefundAccountIn, authorization: Optional[st
     with get_conn() as conn:
         member = require_member(conn, authorization)
         with conn.cursor() as cur:
-            # 層4：口座番号は DB の外の鍵で暗号化し、表示用の下4桁だけを別に持つ
+            # 層4：口座番号はアプリ層で暗号化してから DB へ渡し、表示用の下4桁だけを別に持つ
+            account_enc = encrypt_field(payload.account_number)
             cur.execute(
                 """
                 INSERT INTO refund_accounts (member_id, bank_code, branch_code, account_number_enc, account_last4, holder_kana)
-                VALUES (%s, %s, %s, pgp_sym_encrypt(%s, %s), %s, %s) RETURNING refund_id
+                VALUES (%s, %s, %s, %s, %s, %s) RETURNING refund_id
                 """,
-                (member["member_id"], payload.bank_code, payload.branch_code, payload.account_number, FIELD_KEY,
+                (member["member_id"], payload.bank_code, payload.branch_code, account_enc,
                  payload.account_number[-4:], payload.holder_kana),
             )
             refund_id = cur.fetchone()["refund_id"]
@@ -186,4 +207,7 @@ def link_reservations(
             """
         )
         rows = cur.fetchall()
-    return {"client": x_link_client, "reservations": rows}
+    return JSONResponse(
+        {"client": x_link_client, "reservations": rows},
+        headers={"Cache-Control": "no-store"},
+    )

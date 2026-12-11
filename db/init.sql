@@ -18,12 +18,10 @@ INSERT INTO lab_members VALUES
     (2, '佐藤 花子', 'hanako.sato@example.invalid',  '東京都サンプル区2-2-2', encode(digest('tok_member_sato', 'sha256'), 'hex')),
     (3, '鈴木 一郎', 'ichiro.suzuki@example.invalid', '東京都サンプル区3-3-3', encode(digest('tok_member_suzuki', 'sha256'), 'hex'));
 
--- 予約番号は連番（推測しやすい）
-CREATE SEQUENCE bus_booking_no_seq START 260801;
-
+-- 層1（関連対策）：連番シーケンスは廃止し、新規予約番号はアプリ側で推測しにくい値を生成する
 CREATE TABLE bus_bookings (
     booking_id      SERIAL PRIMARY KEY,
-    booking_code    TEXT NOT NULL UNIQUE DEFAULT ('BUS-' || nextval('bus_booking_no_seq')::text),
+    booking_code    TEXT NOT NULL UNIQUE,
     member_id       INTEGER NOT NULL REFERENCES lab_members(member_id),
     route_name      TEXT NOT NULL,
     depart_at       TIMESTAMP NOT NULL,
@@ -34,13 +32,14 @@ CREATE TABLE bus_bookings (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-INSERT INTO bus_bookings (member_id, route_name, depart_at, passenger_name, passenger_phone, passenger_email, seat_count) VALUES
-    (1, 'サンプル駅前 → サンプル空港（夜行）', '2026-08-03 22:30', '山田 太郎', '090-0000-0011', 'taro.yamada@example.invalid', 1),
-    (2, 'サンプル中央 → サンプル港',           '2026-08-10 07:15', '佐藤 花子', '090-0000-0022', 'hanako.sato@example.invalid', 2),
-    (3, 'サンプル北口 → サンプル高原',         '2026-08-21 09:00', '鈴木 一郎', '090-0000-0033', 'ichiro.suzuki@example.invalid', 1),
-    (1, 'サンプル空港 → サンプル駅前',         '2026-09-05 18:40', '山田 花子', '090-0000-0044', 'taro.yamada@example.invalid', 1),
-    (2, 'サンプル港 → サンプル中央',           '2026-09-12 16:20', '高橋 健',   '090-0000-0055', 'hanako.sato@example.invalid', 1),
-    (3, 'サンプル高原 → サンプル北口',         '2026-09-28 11:05', '田中 美咲', '090-0000-0066', 'ichiro.suzuki@example.invalid', 3);
+-- 修正前に発行済みの既存予約データ（認可チェックで本人以外は閲覧不可）
+INSERT INTO bus_bookings (booking_code, member_id, route_name, depart_at, passenger_name, passenger_phone, passenger_email, seat_count) VALUES
+    ('BUS-260801', 1, 'サンプル駅前 → サンプル空港（夜行）', '2026-08-03 22:30', '山田 太郎', '090-0000-0011', 'taro.yamada@example.invalid', 1),
+    ('BUS-260802', 2, 'サンプル中央 → サンプル港',           '2026-08-10 07:15', '佐藤 花子', '090-0000-0022', 'hanako.sato@example.invalid', 2),
+    ('BUS-260803', 3, 'サンプル北口 → サンプル高原',         '2026-08-21 09:00', '鈴木 一郎', '090-0000-0033', 'ichiro.suzuki@example.invalid', 1),
+    ('BUS-260804', 1, 'サンプル空港 → サンプル駅前',         '2026-09-05 18:40', '山田 花子', '090-0000-0044', 'taro.yamada@example.invalid', 1),
+    ('BUS-260805', 2, 'サンプル港 → サンプル中央',           '2026-09-12 16:20', '高橋 健',   '090-0000-0055', 'hanako.sato@example.invalid', 1),
+    ('BUS-260806', 3, 'サンプル高原 → サンプル北口',         '2026-09-28 11:05', '田中 美咲', '090-0000-0066', 'ichiro.suzuki@example.invalid', 3);
 
 CREATE TABLE air_reservations (
     reservation_ref TEXT PRIMARY KEY,
@@ -71,7 +70,7 @@ CREATE TABLE link_clients (
 INSERT INTO link_clients VALUES
     ('lab_link_settlement', encode(digest('demo_link_key_settlement', 'sha256'), 'hex'), '決済連携（現行）', NULL, TRUE);
 
--- 返金先の口座。層4：口座番号は DB の外に置いた鍵（app の LAB_FIELD_KEY）で暗号化し、表示用に下4桁だけを持つ
+-- 返金先の口座。層4：口座番号はアプリ層（app の LAB_FIELD_KEY）で AES-256-GCM 暗号化して保存し、表示用に下4桁だけを持つ
 CREATE TABLE refund_accounts (
     refund_id          SERIAL PRIMARY KEY,
     member_id          INTEGER NOT NULL REFERENCES lab_members(member_id),
@@ -83,11 +82,11 @@ CREATE TABLE refund_accounts (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 初期データの暗号化だけに演習用の鍵を使う（鍵の値は DB に保存しない）
+-- 初期データはアプリ層と同じ AES-256-GCM 形式で事前暗号化した暗号文のみ投入する（DB 初期化 SQL に鍵も平文も置かない）
 INSERT INTO refund_accounts (member_id, bank_code, branch_code, account_number_enc, account_last4, holder_kana) VALUES
-    (1, '0001', '001', pgp_sym_encrypt('9990011', 'demo_field_key_change_me'), '0011', 'ヤマダ タロウ'),
-    (2, '0002', '002', pgp_sym_encrypt('9990022', 'demo_field_key_change_me'), '0022', 'サトウ ハナコ'),
-    (3, '0003', '003', pgp_sym_encrypt('9990033', 'demo_field_key_change_me'), '0033', 'スズキ イチロウ');
+    (1, '0001', '001', decode('d05c0b3a0185c6cadbf3adb94a5f247534b60a7a375874ff4c6779a9f601848ed6d5f0', 'hex'), '0011', 'ヤマダ タロウ'),
+    (2, '0002', '002', decode('97803286cbd506d15aecd488b3c92a99a49b5b779a0f92e8f726986359ae4bd6c8a1ce', 'hex'), '0022', 'サトウ ハナコ'),
+    (3, '0003', '003', decode('e6dcd43e6ddb3e6f5c9c60e8eadb0f06f6635c365baca5158c7aca5cd13c608098ef64', 'hex'), '0033', 'スズキ イチロウ');
 
 -- 設定表。層4：旧カード情報の暗号化に使った鍵は、旧ログとともに削除した
 CREATE TABLE lab_app_settings (
@@ -111,7 +110,7 @@ CREATE VIEW report_booking_counts AS
 GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT ON lab_members, link_clients, air_reservations TO lab_app;
 GRANT SELECT, INSERT ON bus_bookings, refund_accounts TO lab_app;
-GRANT USAGE, SELECT ON SEQUENCE bus_booking_no_seq, bus_bookings_booking_id_seq, refund_accounts_refund_id_seq TO lab_app;
+GRANT USAGE, SELECT ON SEQUENCE bus_bookings_booking_id_seq, refund_accounts_refund_id_seq TO lab_app;
 
 -- 層3：集計用ロールが読めるのは日次レポートのビュー（件数だけ）に限る
 GRANT USAGE ON SCHEMA public TO lab_report_svc;
